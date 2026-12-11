@@ -29,6 +29,7 @@ import subprocess
 import shutil
 import base64
 import time
+import glob
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -968,6 +969,13 @@ def _main():
              "déjà extraits dans data/crops_per_video/{POSTE}/"
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reprise après interruption : saute les postes ayant déjà un CSV "
+             "results/batch_{POSTE}_*.csv et réutilise les vidéos dont les crops "
+             "sont déjà dans data/crops_per_video/{POSTE}/ (SAM3 non relancé)"
+    )
+    parser.add_argument(
         "--max-videos",
         type=int,
         default=0,
@@ -1063,8 +1071,10 @@ def _main():
     # Fichier de log pour suivi en temps réel
     os.makedirs(RESULTS_DIR, exist_ok=True)
     progress_log = os.path.join(RESULTS_DIR, "batch_progress.log")
-    with open(progress_log, 'w') as f:
-        f.write(f"=== BATCH PROCESSOR — Démarré {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+    with open(progress_log, 'a' if args.resume else 'w') as f:
+        if args.resume:
+            f.write("\n\n")
+        f.write(f"=== BATCH PROCESSOR {'(REPRISE) ' if args.resume else ''}— Démarré {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
         f.write(f"Postes: {', '.join(p[0] for p in postes)}\n")
         f.write(f"Vidéos total: {total_videos}\n\n")
 
@@ -1079,6 +1089,11 @@ def _main():
         if args.max_videos > 0:
             videos = videos[:args.max_videos]
 
+        if args.resume and not args.ocr_only and glob.glob(
+                os.path.join(RESULTS_DIR, f"batch_{poste_name}_*.csv")):
+            log_progress(f"\n⏭️  POSTE {poste_idx + 1}/{len(postes)}: {poste_name} déjà terminé (CSV présent) → ignoré (--resume)")
+            continue
+
         poste_start = time.time()
         poste_total_size = sum(os.path.getsize(v) for v in videos)
 
@@ -1091,7 +1106,7 @@ def _main():
 
         # Préparer le dossier de crops par vidéo
         poste_crops_dir = os.path.join(CROPS_BASE_DIR, poste_name)
-        if os.path.exists(poste_crops_dir) and not args.ocr_only:
+        if os.path.exists(poste_crops_dir) and not args.ocr_only and not args.resume:
             shutil.rmtree(poste_crops_dir)
         os.makedirs(poste_crops_dir, exist_ok=True)
 
@@ -1115,6 +1130,34 @@ def _main():
             video_start = time.time()
 
             date_str, start_dt = parse_video_name(video_name)
+
+            if args.resume and not args.ocr_only:
+                # Vidéo déjà extraite avant l'interruption ? Le dossier _frames est écrit
+                # en dernier : sa présence (non vide) signale une extraction complète.
+                video_base = os.path.splitext(video_name)[0]
+                video_crop_dir = os.path.join(poste_crops_dir, video_base)
+                video_frames_dir = os.path.join(poste_crops_dir, video_base + "_frames")
+                crop_files = [f for f in os.listdir(video_crop_dir)
+                              if f.lower().endswith(('.jpg', '.png', '.jpeg'))] \
+                    if os.path.isdir(video_crop_dir) else []
+                frames_done = os.path.isdir(video_frames_dir) and os.listdir(video_frames_dir)
+                if crop_files and frames_done:
+                    videos_with_crops.append({
+                        "video_path": video_path,
+                        "crops_dir": video_crop_dir,
+                        "frames_dir": video_frames_dir,
+                        "video_name": video_name,
+                        "fps": get_video_fps(video_path),
+                        "date_str": date_str,
+                        "start_dt": start_dt,
+                        "crop_count": len(crop_files),
+                    })
+                    log_progress(f"📹 {video_name}: {len(crop_files)} crops déjà extraits → SAM3 sauté (--resume)")
+                    continue
+                # Extraction partielle éventuelle : repartir de zéro pour cette vidéo
+                for d in (video_crop_dir, video_frames_dir):
+                    if os.path.isdir(d):
+                        shutil.rmtree(d)
 
             if args.ocr_only:
                 # Réutiliser les crops déjà extraits par SAM3 (aucun traitement GPU SAM3)
