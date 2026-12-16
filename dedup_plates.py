@@ -251,6 +251,8 @@ PARKED_WINDOW_S = 60    # mêmes chiffres + un groupe de lettres IDENTIQUE : cha
                         # trou > 60 s (véhicule lent, arrêté ou garé relu pendant des minutes).
                         # NB : « à 1 lettre près » fusionnait des véhicules différents en
                         # trafic dense (EP-700-AA / EV-700-ZZ sur E5) → abandonné.
+REENTRY_WINDOW_S = 900  # deux lectures de la même plaque distantes de plus de 15 min sont
+                        # deux passages distincts (entrée/sortie, aller/retour) et sont gardés.
 
 
 def same_passage(plate1, plate2, dt):
@@ -427,14 +429,17 @@ def deduplicate_poste(results):
             break
         rows = merged
 
-    seen = set()
+    # Dédoublonnage final : même plaque = doublon seulement si les deux passages
+    # sont distants de moins de REENTRY_WINDOW_S secondes.
+    # Au-delà de cette fenêtre, la plaque est conservée (entrée puis sortie, etc.).
+    seen_last_ts = {}  # plate_norm -> dernier datetime conservé
     unique = []
-    for _, r in rows:
+    for ts, r in rows:
         key = _normalize(r["plate"])
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(r)
+        last_ts = seen_last_ts.get(key)
+        if last_ts is None or (ts - last_ts).total_seconds() >= REENTRY_WINDOW_S:
+            seen_last_ts[key] = ts
+            unique.append(r)
 
     return unique + untimed
 

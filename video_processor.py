@@ -37,7 +37,8 @@ VEHICLE_MAPPING = {
     "BUS": "bus", "VUL": "light commercial vehicle",
 }
 
-CONFIDENCE_THRESHOLD = 0.4
+CONFIDENCE_THRESHOLD = 0.4          # seuil détection plaque
+VEHICLE_CONFIDENCE_THRESHOLD = 0.2  # seuil détection catégorie véhicule (plus permissif)
 FRAME_SKIP = int(os.environ.get('FRAME_SKIP', '3'))
 
 # ==============================================================================
@@ -146,7 +147,7 @@ def process_videos():
                                 if v_sc is not None and len(v_sc) > 0:
                                     v_sc_np = v_sc.float().cpu().numpy()
                                     max_s = float(v_sc_np.max())
-                                    if max_s >= CONFIDENCE_THRESHOLD:
+                                    if max_s >= VEHICLE_CONFIDENCE_THRESHOLD:
                                         if best_v is None or max_s > best_v['score']:
                                             best_v = {'label': v_label, 'score': max_s}
                             
