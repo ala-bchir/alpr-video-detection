@@ -251,6 +251,9 @@ PARKED_WINDOW_S = 60    # mêmes chiffres + un groupe de lettres IDENTIQUE : cha
                         # trou > 60 s (véhicule lent, arrêté ou garé relu pendant des minutes).
                         # NB : « à 1 lettre près » fusionnait des véhicules différents en
                         # trafic dense (EP-700-AA / EV-700-ZZ sur E5) → abandonné.
+MAX_PASSAGES_PER_DAY = 6  # une plaque vue plus de 6 fois sur un poste dans la journée est
+                          # une lecture fausse récurrente (ex. X4412**), sauf si c'est un bus
+                          # (ligne régulière) : voir remove_excessive_repeats.
 REENTRY_WINDOW_S = 900  # deux lectures de la même plaque distantes de plus de 15 min sont
                         # deux passages distincts (entrée/sortie, aller/retour) et sont gardés.
 
@@ -441,7 +444,27 @@ def deduplicate_poste(results):
             seen_last_ts[key] = ts
             unique.append(r)
 
-    return unique + untimed
+    return remove_excessive_repeats(unique) + untimed
+
+
+def remove_excessive_repeats(results, max_passages=MAX_PASSAGES_PER_DAY):
+    """
+    Supprime toutes les lignes des plaques vues plus de max_passages fois sur le poste,
+    sauf les bus : une plaque dont la catégorie la plus fréquente (hors INCONNU) est BUS
+    est gardée (lignes de bus régulières, ex. passage toutes les 70 min).
+    """
+    from collections import Counter
+    counts = Counter(_normalize(r["plate"]) for r in results)
+    cats = {}
+    for r in results:
+        cat = r.get("category", "INCONNU")
+        if cat != "INCONNU":
+            cats.setdefault(_normalize(r["plate"]), Counter())[cat] += 1
+    def _is_bus(key):
+        c = cats.get(key)
+        return bool(c) and c.most_common(1)[0][0] == "BUS"
+    return [r for r in results
+            if counts[_normalize(r["plate"])] <= max_passages or _is_bus(_normalize(r["plate"]))]
 
 
 if __name__ == "__main__":

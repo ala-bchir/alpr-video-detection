@@ -267,14 +267,14 @@ def extract_vehicle_category(filename):
     """
     Extrait la catégorie de véhicule depuis le nom du fichier crop.
     Format attendu: plaque_f{frame}_{timestamp}_{CATEGORY}.jpg
-    Catégories possibles: VL, PL, MOTO, BUS, VAN, INCONNU
+    Catégories possibles: VL, PL, MOTO, BUS, VUL, INCONNU (VAN : ancien nom)
     """
     # Chercher le dernier segment avant l'extension
     name_no_ext = os.path.splitext(filename)[0]
     parts = name_no_ext.split('_')
     if parts:
         last_part = parts[-1].upper()
-        if last_part in ('VL', 'PL', 'MOTO', 'BUS', 'VAN', 'INCONNU'):
+        if last_part in ('VL', 'PL', 'MOTO', 'BUS', 'VUL', 'VAN', 'INCONNU'):
             return last_part
     return "INCONNU"
 
