@@ -87,6 +87,7 @@ COPY auto_sort_plates.py  .
 COPY homography.py        .
 COPY regex_augmente.py    .
 COPY dedup_plates.py      .
+COPY plate_direction.py   .
 COPY worker.py            .
 COPY sam3_weights.pt      .
 

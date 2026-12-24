@@ -67,6 +67,21 @@ def apply_mask(frame, mask_zones):
             frame[y1:y2, x1:x2] = 0
     return frame
 
+def box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+def keep_distinct_plates(dets, max_iou=0.3):
+    """Une seule boîte par plaque (les deux prompts trouvent souvent la même), meilleur score d'abord."""
+    kept = []
+    for d in sorted(dets, key=lambda d: d['score'], reverse=True):
+        if all(box_iou(d['box'], k['box']) <= max_iou for k in kept):
+            kept.append(d)
+    return kept
+
 def setup_model():
     print(f"🏗️ Chargement de SAM 3 sur {DEVICE}...")
     model = build_sam3_image_model(checkpoint_path=WEIGHTS_PATH, device=DEVICE)
@@ -89,6 +104,7 @@ def process_videos():
     
     # CHARGEMENT UNIQUE DU JSON
     all_detections = {}
+    positions = {}  # 'f{frame}_p{n}' → position de la plaque (sens de circulation)
     if os.path.exists(detections_file):
         try:
             with open(detections_file, 'r') as f: all_detections = json.load(f)
@@ -123,7 +139,7 @@ def process_videos():
                     # Changement dtype: float16 est plus stable que bfloat16 sur certaines configs mixtes
                     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.float16):
                         inference_state = processor.set_image(pil_img)
-                        best_det = None
+                        plate_dets = []
 
                         # 1. Détection Plaque
                         for ls_label, sam_prompt in LABEL_MAPPING.items():
@@ -134,11 +150,11 @@ def process_videos():
                                 b_np, s_np = boxes.float().cpu().numpy(), scores.float().cpu().numpy()
                                 for b, s in zip(b_np, s_np):
                                     if s > CONFIDENCE_THRESHOLD:
-                                        if best_det is None or s > best_det['score']:
-                                            best_det = {'label': ls_label, 'score': float(s), 'box': b}
+                                        plate_dets.append({'label': ls_label, 'score': float(s), 'box': b})
+                        plate_dets = keep_distinct_plates(plate_dets)
 
                         # 2. Détection Véhicule (si plaque trouvée)
-                        if best_det:
+                        if plate_dets:
                             vehicle_cat = "INCONNU"
                             best_v = None
                             for v_label, v_prompt in VEHICLE_MAPPING.items():
@@ -154,18 +170,25 @@ def process_videos():
                             if best_v: vehicle_cat = best_v['label']
 
                             # Sauvegarde
-                            x1, y1, x2, y2 = map(int, best_det['box'])
-                            plate_crop = frame[max(0,y1):min(frame_height,y2), max(0,x1):min(frame_width,x2)]
-                            
                             timestamp = datetime.now().strftime("%H%M%S")
-                            filename = f"{best_det['label']}_f{frame_count}_{timestamp}_{vehicle_cat}.jpg"
+                            for n, det in enumerate(plate_dets):
+                                x1, y1, x2, y2 = map(int, det['box'])
+                                plate_crop = frame[max(0,y1):min(frame_height,y2), max(0,x1):min(frame_width,x2)]
+                                if plate_crop.size == 0:
+                                    continue
+                                filename = f"{det['label']}_f{frame_count}_{timestamp}_p{n}_{vehicle_cat}.jpg"
 
-                            cv2.imwrite(os.path.join(OUTPUT_IMAGES_DIR, filename), frame)
-                            cv2.imwrite(os.path.join(OUTPUT_CROP_DIR, filename), plate_crop)
-                            
-                            # MISE À JOUR DU DICTIONNAIRE EN MÉMOIRE (Pas d'écriture disque ici)
-                            all_detections[filename] = vehicle_cat
-                            saved_count += 1
+                                if n == 0:  # une seule photo entière par frame
+                                    cv2.imwrite(os.path.join(OUTPUT_IMAGES_DIR, filename), frame)
+                                cv2.imwrite(os.path.join(OUTPUT_CROP_DIR, filename), plate_crop)
+
+                                # MISE À JOUR DU DICTIONNAIRE EN MÉMOIRE (Pas d'écriture disque ici)
+                                all_detections[filename] = vehicle_cat
+                                positions[f"f{frame_count}_p{n}"] = {
+                                    "frame": frame_count,
+                                    "box": [round(float(v), 1) for v in det['box']],
+                                }
+                                saved_count += 1
 
                         # NETTOYAGE MÉMOIRE IMMÉDIAT
                         del inference_state
@@ -183,6 +206,8 @@ def process_videos():
     # SAUVEGARDE UNIQUE DU JSON À LA FIN DE TOUTES LES VIDÉOS
     with open(detections_file, 'w') as f:
         json.dump(all_detections, f, indent=2)
+    with open(os.path.join(OUTPUT_CROP_DIR, "positions.json"), 'w') as f:
+        json.dump(positions, f)
     print(f"✅ Terminé. {len(all_detections)} total detections sauvegardées.")
 
 if __name__ == "__main__":

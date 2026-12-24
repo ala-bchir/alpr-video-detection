@@ -10,7 +10,9 @@ Formats vidéo acceptés :
   - H.265 : U20260310-06584419N100.265
   → La date et l'heure de début sont extraites du nom du fichier.
 
-Colonnes CSV : Poste, Date, Timestamp, Categorie, Plaque
+Colonnes CSV : Poste, Date, Timestamp, Categorie, Plaque, Sens
+  Sens = autorise / interdit / indetermine, d'après la flèche dessinée avec
+  mask_picker.py (sans flèche : toujours indetermine)
 
 Usage:
     python3 batch_processor.py
@@ -35,6 +37,8 @@ from pathlib import Path
 
 import cv2
 from openai import OpenAI
+
+import plate_direction
 
 # ============== CONFIGURATION ==============
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -245,6 +249,21 @@ def load_mask_config(poste_dir, poste_name=None):
     except (json.JSONDecodeError, IOError) as e:
         print(f"   ⚠️  Erreur lecture mask.json: {e}")
         return []
+
+
+def load_direction_arrow(poste_dir, video_name, poste_name=None):
+    """
+    Flèche du sens autorisé pour cette vidéo (dessinée avec mask_picker.py), ou None.
+    Chaque voie (fichiers 1_… / 2_…) est une caméra différente : elle a sa flèche.
+    """
+    is_virtual = poste_name and poste_name != os.path.basename(poste_dir)
+    mask_file = os.path.join(poste_dir, f"mask_{poste_name}.json" if is_virtual else "mask.json")
+    try:
+        with open(mask_file) as f:
+            directions = json.load(f).get("directions") or {}
+    except (OSError, json.JSONDecodeError):
+        return None
+    return directions.get(get_video_lane(video_name) or "default")
 
 
 def get_video_fps(video_path):
@@ -727,12 +746,17 @@ def calculate_timestamps(results, start_datetime, fps):
             "category": r.get("category", "INCONNU"),
             "filename": r.get("filename", ""),
             "readings": r.get("readings", [r["plate"]]),
+            "sens": r.get("sens", plate_direction.SENS_INCONNU),
+            "moving": r.get("moving", False),
         })
     return final
 
 
 def apply_same_second_filter(results):
-    """Filtre anti-hallucination : une seule plaque par seconde."""
+    """
+    Filtre anti-hallucination : une seule plaque par seconde, sauf les plaques
+    suivies en mouvement (deux véhicules réels peuvent passer en même temps).
+    """
     from collections import defaultdict
 
     FORMAT_PRIORITY = {"SIV": 0, "FNI": 1, "UNKNOWN": 2}
@@ -743,6 +767,10 @@ def apply_same_second_filter(results):
 
     cleaned = []
     for time_key, plates in sorted(groups.items()):
+        moving = [r for r in plates if r.get("moving")]
+        if moving:
+            cleaned.extend(moving)
+            continue
         best = min(plates, key=lambda r: (
             FORMAT_PRIORITY.get(r.get("format", "UNKNOWN"), 2),
             r["plate"].count("*")
@@ -895,7 +923,7 @@ def process_single_video(video_path, frame_skip=1, time_window=3, glm_ready=Fals
 def export_poste_csv(poste_name, all_results):
     """
     Exporte les résultats d'un poste entier dans un seul CSV.
-    Colonnes: Poste, Date, Timestamp, Categorie, Plaque
+    Colonnes: Poste, Date, Timestamp, Categorie, Plaque, Sens
     """
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -907,7 +935,7 @@ def export_poste_csv(poste_name, all_results):
 
     with open(output_file, 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(["Poste", "Date", "Timestamp", "Categorie", "Plaque"])
+        writer.writerow(["Poste", "Date", "Timestamp", "Categorie", "Plaque", "Sens"])
 
         for r in all_results:
             writer.writerow([
@@ -915,7 +943,8 @@ def export_poste_csv(poste_name, all_results):
                 r["date"],
                 r["timestamp"],
                 r.get("category", "INCONNU"),
-                r["plate"]
+                r["plate"],
+                r.get("sens", plate_direction.SENS_INCONNU)
             ])
 
     print(f"\n📄 CSV exporté: {output_file}")
@@ -1103,6 +1132,11 @@ def _main():
 
         # Charger le mask pour ce poste
         mask_zones = load_mask_config(poste_dir, poste_name)
+        sans_fleche = sorted({get_video_lane(v) or "unique" for v in videos
+                              if not load_direction_arrow(poste_dir, os.path.basename(v), poste_name)})
+        if sans_fleche:
+            log_progress(f"   ⚠️  Pas de flèche de sens (voie {', '.join(sans_fleche)}) → sens "
+                         f"'indetermine'. À dessiner : python3 mask_picker.py {poste_dir}")
 
         # Préparer le dossier de crops par vidéo
         poste_crops_dir = os.path.join(CROPS_BASE_DIR, poste_name)
@@ -1259,6 +1293,9 @@ def _main():
                 if f.lower().endswith(('.jpg', '.png', '.jpeg')):
                     shutil.copy2(os.path.join(CORRECTED_DIR, f), os.path.join(video_crop_dir, f))
                     corrected_count += 1
+            positions_src = os.path.join(CROP_DIR, plate_direction.POSITIONS_FILE)
+            if os.path.exists(positions_src):
+                shutil.copy2(positions_src, video_crop_dir)
 
             # Sauvegarder les frames entières (data/images/) par vidéo
             video_frames_dir = os.path.join(poste_crops_dir, video_base + "_frames")
@@ -1435,7 +1472,18 @@ def _main():
             if not filtered:
                 continue
 
-            deduped = apply_deduplication(filtered, vinfo["fps"], args.time_window)
+            # Sens de circulation : passages suivis + flèche du poste
+            positions = plate_direction.load_positions(vinfo["crops_dir"])
+            if not positions:
+                log_progress("   ⚠️  Positions des plaques absentes (crops d'une ancienne version) → sens inconnu")
+            plate_direction.assign_tracks(
+                filtered, positions,
+                load_direction_arrow(poste_dir, vinfo["video_name"], poste_name), vinfo["fps"])
+            from dedup_plates import collapse_tracks
+            passages = collapse_tracks(filtered)
+            log_progress(f"   🧭 Suivi: {len(filtered)} lectures → {len(passages)} passages")
+
+            deduped = apply_deduplication(passages, vinfo["fps"], args.time_window)
             timestamped = calculate_timestamps(deduped, vinfo["start_dt"], vinfo["fps"])
             unique = apply_same_second_filter(timestamped)
 
@@ -1446,11 +1494,13 @@ def _main():
                 if old_filename:
                     old_path = os.path.join(vinfo["crops_dir"], old_filename)
                     if os.path.exists(old_path):
-                        # Construire le nouveau nom : PLATE_f{frame}_{timestamp}_{CATEGORY}.jpg
+                        # Construire le nouveau nom : PLATE_f{frame}_p{n}_{CATEGORY}.jpg
+                        # (f/p conservés : ils relient le crop à positions.json en --ocr-only)
                         plate_safe = r["plate"].replace("*", "_")
                         ext = os.path.splitext(old_filename)[1]
                         category = r.get("category", "INCONNU")
-                        new_filename = f"{plate_safe}_f{r['frame']}_{category}{ext}"
+                        key = plate_direction.detection_key(old_filename) or f"f{r['frame']}"
+                        new_filename = f"{plate_safe}_{key}_{category}{ext}"
                         new_path = os.path.join(vinfo["crops_dir"], new_filename)
                         try:
                             os.rename(old_path, new_path)
@@ -1515,6 +1565,9 @@ def _main():
             # Un seul CSV par poste (les deux voies fusionnées, triées par Date puis Timestamp)
             csv_path = export_poste_csv(poste_name, poste_results)
             generated_csvs.append(csv_path)
+            n_sens = {s: sum(r.get("sens") == s for r in poste_results)
+                      for s in (plate_direction.SENS_OK, plate_direction.SENS_KO, plate_direction.SENS_INCONNU)}
+            log_progress("   🧭 Sens: " + ", ".join(f"{n} {s}" for s, n in n_sens.items()))
             if poste_dual.get(poste_name):
                 v1_count = sum(1 for r in poste_results if r.get("voie") == "1")
                 v2_count = sum(1 for r in poste_results if r.get("voie") == "2")

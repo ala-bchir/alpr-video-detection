@@ -13,6 +13,8 @@ La comparaison se fait contre la MEILLEURE plaque du groupe courant
 
 import re
 
+from plate_direction import merge_sens, opposite
+
 
 def _normalize(plate):
     """Supprime tirets, espaces et étoiles pour la comparaison."""
@@ -69,6 +71,33 @@ def _pick_best(group):
     ))
 
 
+def collapse_tracks(results):
+    """
+    Un passage suivi (même 'track') = une seule ligne : plaque élue par vote sur
+    toutes ses lectures. Les lectures sans passage sont rendues telles quelles.
+    """
+    from collections import Counter
+    groups, out = {}, []
+    for r in results:
+        if r.get("track") is None:
+            out.append(r)
+        else:
+            groups.setdefault(r["track"], []).append(r)
+    for rows in groups.values():
+        counts = Counter(_normalize(r["plate"]) for r in rows)
+        rows.sort(key=lambda r: (-counts[_normalize(r["plate"])], r["frame"]))
+        best = dict(_pick_best(rows))
+        best["readings"] = [r["plate"] for r in rows]
+        voted = _vote_plate(best["readings"])
+        if voted:
+            best["plate"], best["format"] = voted, "SIV"
+        cats = Counter(r["category"] for r in rows if r.get("category", "INCONNU") != "INCONNU")
+        if cats:
+            best["category"] = cats.most_common(1)[0][0]
+        out.append(best)
+    return sorted(out, key=lambda r: r["frame"])
+
+
 def deduplicate(results, fps, time_window=3):
     """
     Déduplication par fenêtre temporelle + distance d'édition.
@@ -111,6 +140,8 @@ def deduplicate(results, fps, time_window=3):
             if results[j]["frame"] - latest_frame > frame_window:
                 continue
 
+            if opposite(best.get("sens"), results[j].get("sens")):
+                continue  # deux véhicules qui se croisent
             if are_duplicates(best["plate"], results[j]["plate"]):
                 group.append(results[j])
                 used.add(j)
@@ -122,6 +153,8 @@ def deduplicate(results, fps, time_window=3):
         best = dict(best)
         # Toutes les lectures OCR du groupe, pour le vote final au niveau du poste
         best["readings"] = [r for g in group for r in g.get("readings", [g["plate"]])]
+        best["sens"] = merge_sens(group)
+        best["moving"] = any(g.get("moving") for g in group)
         deduplicated.append(best)
 
     return deduplicated
@@ -352,6 +385,8 @@ def _merge_near_passages(rows):
             dt = (rows[j][0] - rows[i][0]).total_seconds()
             if dt > PARKED_WINDOW_S:
                 break
+            if opposite(rows[i][1].get("sens"), rows[j][1].get("sens")):
+                continue
             if same_passage(rows[i][1]["plate"], rows[j][1]["plate"], dt):
                 parent[find(j)] = find(i)
 
@@ -377,6 +412,7 @@ def _merge_near_passages(rows):
             best["plate"] = voted
             best["format"] = "SIV"
         best["readings"] = all_readings
+        best["sens"] = merge_sens([rows[k][1] for k in idx])
         best["date"] = first["date"]
         best["timestamp"] = first["timestamp"]
         if best.get("category", "INCONNU") == "INCONNU":
@@ -435,13 +471,15 @@ def deduplicate_poste(results):
     # Dédoublonnage final : même plaque = doublon seulement si les deux passages
     # sont distants de moins de REENTRY_WINDOW_S secondes.
     # Au-delà de cette fenêtre, la plaque est conservée (entrée puis sortie, etc.).
-    seen_last_ts = {}  # plate_norm -> dernier datetime conservé
+    # Aller puis retour (sens opposés) = deux passages, même rapprochés.
+    seen_last = {}  # plate_norm -> (dernier datetime conservé, sens)
     unique = []
     for ts, r in rows:
         key = _normalize(r["plate"])
-        last_ts = seen_last_ts.get(key)
-        if last_ts is None or (ts - last_ts).total_seconds() >= REENTRY_WINDOW_S:
-            seen_last_ts[key] = ts
+        last = seen_last.get(key)
+        if last is None or (ts - last[0]).total_seconds() >= REENTRY_WINDOW_S \
+                or opposite(last[1], r.get("sens")):
+            seen_last[key] = (ts, r.get("sens"))
             unique.append(r)
 
     return remove_excessive_repeats(unique) + untimed

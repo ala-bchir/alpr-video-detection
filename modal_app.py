@@ -152,6 +152,7 @@ alpr_image = (
     .add_local_file("homography.py", "/app/code/homography.py")
     .add_local_file("regex_augmente.py", "/app/code/regex_augmente.py")
     .add_local_file("dedup_plates.py", "/app/code/dedup_plates.py")
+    .add_local_file("plate_direction.py", "/app/code/plate_direction.py")
 )
 
 

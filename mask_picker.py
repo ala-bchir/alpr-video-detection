@@ -3,13 +3,17 @@
 Mask Picker Web — Outil web pour définir les zones à masquer par poste.
 
 Ouvre un serveur web local et affiche la première frame d'une vidéo du poste.
-Permet de dessiner des polygones à masquer directement dans le navigateur.
+Permet de dessiner des polygones à masquer directement dans le navigateur, et la
+flèche du sens autorisé (bouton « Sens ») utilisée pour la colonne Sens du CSV.
 Sauvegarde le résultat dans mask.json dans le dossier du poste.
 
 Usage:
     python3 mask_picker.py data/videos/CA1
     python3 mask_picker.py data/videos/CA1 --port 8080
     python3 mask_picker.py data/videos/CA1 --video 2_20260228_100800_0025d5.avi
+
+Poste à deux caméras (fichiers 1_… et 2_…) : une flèche par caméra. Relancer avec
+--video 2_… pour dessiner la seconde ; la première est conservée.
 """
 
 import os
@@ -28,6 +32,8 @@ FRAME_B64 = ""
 FRAME_W = 0
 FRAME_H = 0
 EXISTING_ZONES = []
+EXISTING_ARROW = None
+LANE = "default"  # préfixe 1 / 2 de la vidéo affichée : une flèche par caméra
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -75,6 +81,9 @@ HTML_PAGE = """<!DOCTYPE html>
     cursor: pointer;
     transition: all 0.2s;
   }}
+  .btn-sens {{ background: #0ea5e9; color: #fff; }}
+  .btn-sens:hover {{ background: #0284c7; }}
+  .btn-sens.active {{ outline: 3px solid #fff; }}
   .btn-save {{ background: #22c55e; color: #fff; }}
   .btn-save:hover {{ background: #16a34a; transform: scale(1.03); }}
   .btn-undo {{ background: #f59e0b; color: #000; }}
@@ -126,6 +135,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="controls">
     <span class="badge" id="zoneCount">0 zone(s)</span>
     <button class="btn btn-cancel" id="btnCancel" onclick="cancelPoly()" style="display:none;">✖ Annuler poly</button>
+    <button class="btn btn-sens" id="btnSens" onclick="toggleSens()">➡️ Sens autorisé</button>
     <button class="btn btn-undo" onclick="undoZone()">↩ Annuler</button>
     <button class="btn btn-reset" onclick="resetZones()">🔄 Reset</button>
     <button class="btn btn-save" onclick="saveZones()">💾 Sauvegarder</button>
@@ -135,7 +145,8 @@ HTML_PAGE = """<!DOCTYPE html>
 <div class="help">
   🖱️ <b>Clic gauche</b> = ajouter un sommet &nbsp;|&nbsp;
   <b>Double-clic</b> ou clic proche du 1er point = fermer le polygone &nbsp;|&nbsp;
-  <b>Échap</b> = annuler le polygone en cours
+  <b>Échap</b> = annuler le polygone en cours<br>
+  ➡️ <b>Sens autorisé</b> : cliquez sur le bouton, puis 2 clics sur l'image (départ, arrivée des véhicules)
 </div>
 
 <div class="canvas-container">
@@ -183,6 +194,9 @@ let zones = zonesRaw.map(z => {{
 }});
 
 let currentPoly = [];   // points being drawn (canvas coords)
+let arrow = {existing_arrow};   // sens autorisé : {{x1, y1, x2, y2}} (coordonnées réelles) ou null
+let sensMode = false;    // true = les clics dessinent la flèche
+let arrowStart = null;   // 1er clic de la flèche (canvas coords)
 let mousePos = null;     // current mouse position for live preview
 const CLOSE_DIST = 12;   // px distance to snap-close to first point
 
@@ -229,6 +243,14 @@ function redraw() {{
       ctx.fill();
     }}
   }}
+
+  // Flèche du sens autorisé
+  if (arrow) {{
+    const [ax, ay] = toCanvas(arrow.x1, arrow.y1);
+    const [bx, by] = toCanvas(arrow.x2, arrow.y2);
+    drawArrow(ax, ay, bx, by);
+  }}
+  if (arrowStart && mousePos) drawArrow(arrowStart.cx, arrowStart.cy, mousePos.cx, mousePos.cy);
 
   // Draw current polygon being built
   if (currentPoly.length > 0) {{
@@ -288,6 +310,61 @@ function redraw() {{
   btnCancel.style.display = currentPoly.length > 0 ? 'inline-block' : 'none';
 }}
 
+function drawArrow(ax, ay, bx, by) {{
+  const angle = Math.atan2(by - ay, bx - ax);
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(ax, ay);
+  ctx.lineTo(bx, by);
+  for (const side of [-1, 1]) {{
+    ctx.moveTo(bx, by);
+    ctx.lineTo(bx - 22 * Math.cos(angle + side * 0.5), by - 22 * Math.sin(angle + side * 0.5));
+  }}
+  ctx.stroke();
+}}
+
+function setSensMode(on) {{
+  sensMode = on;
+  arrowStart = null;
+  document.getElementById('btnSens').classList.toggle('active', on);
+}}
+
+function toggleSens() {{
+  if (currentPoly.length > 0) {{
+    statusEl.textContent = '⚠️ Fermez ou annulez le polygone en cours avant de dessiner le sens';
+    statusEl.className = 'status error';
+    return;
+  }}
+  setSensMode(!sensMode);
+  statusEl.textContent = sensMode ? "Sens autorisé : cliquez là d'où viennent les véhicules, puis là où ils vont"
+                                  : 'Prêt — cliquez pour dessiner des polygones sur les zones à masquer';
+  statusEl.className = 'status';
+  redraw();
+}}
+
+function clickSens(cx, cy) {{
+  if (!arrowStart) {{
+    arrowStart = {{ cx, cy }};
+    mousePos = {{ cx, cy }};
+    statusEl.textContent = "Départ placé — cliquez maintenant là où vont les véhicules";
+    statusEl.className = 'status';
+    return;
+  }}
+  if (dist(arrowStart.cx, arrowStart.cy, cx, cy) < 30) {{
+    statusEl.textContent = "Flèche trop courte : cliquez l'arrivée plus loin du départ";
+    statusEl.className = 'status error';
+    return;
+  }}
+  const a = toReal(arrowStart.cx, arrowStart.cy), b = toReal(cx, cy);
+  arrow = {{ x1: a.x, y1: a.y, x2: b.x, y2: b.y }};
+  setSensMode(false);
+  mousePos = null;
+  statusEl.textContent = 'Sens autorisé défini — pensez à sauvegarder';
+  statusEl.className = 'status';
+  redraw();
+}}
+
 function closePoly() {{
   if (currentPoly.length < 3) {{
     statusEl.textContent = 'Il faut au moins 3 points pour fermer un polygone';
@@ -317,6 +394,11 @@ canvas.addEventListener('click', (e) => {{
   const cx = e.clientX - rect.left;
   const cy = e.clientY - rect.top;
 
+  if (sensMode) {{
+    clickSens(cx, cy);
+    return;
+  }}
+
   // If close to first point and enough vertices → close
   if (currentPoly.length >= 3) {{
     const d = dist(cx, cy, currentPoly[0].cx, currentPoly[0].cy);
@@ -334,6 +416,7 @@ canvas.addEventListener('click', (e) => {{
 
 canvas.addEventListener('dblclick', (e) => {{
   e.preventDefault();
+  if (sensMode || currentPoly.length === 0) return;
   // Remove the last single-click point that was just added by the click event
   if (currentPoly.length > 3) {{
     currentPoly.pop();
@@ -342,7 +425,7 @@ canvas.addEventListener('dblclick', (e) => {{
 }});
 
 canvas.addEventListener('mousemove', (e) => {{
-  if (currentPoly.length === 0) return;
+  if (currentPoly.length === 0 && !arrowStart) return;
   const rect = canvas.getBoundingClientRect();
   mousePos = {{ cx: e.clientX - rect.left, cy: e.clientY - rect.top }};
   redraw();
@@ -350,6 +433,7 @@ canvas.addEventListener('mousemove', (e) => {{
 
 document.addEventListener('keydown', (e) => {{
   if (e.key === 'Escape') {{
+    setSensMode(false);
     cancelPoly();
   }}
   // Ctrl+Z to undo last vertex or last zone
@@ -368,6 +452,14 @@ document.addEventListener('keydown', (e) => {{
 }});
 
 function undoZone() {{
+  if (sensMode) {{
+    setSensMode(false);
+    mousePos = null;
+    statusEl.textContent = 'Dessin du sens annulé';
+    statusEl.className = 'status';
+    redraw();
+    return;
+  }}
   if (currentPoly.length > 0) {{
     cancelPoly();
     return;
@@ -382,9 +474,11 @@ function undoZone() {{
 
 function resetZones() {{
   zones = [];
+  arrow = null;
+  setSensMode(false);
   currentPoly = [];
   mousePos = null;
-  statusEl.textContent = 'Toutes les zones supprimées';
+  statusEl.textContent = 'Toutes les zones et la flèche supprimées';
   statusEl.className = 'status';
   redraw();
 }}
@@ -398,12 +492,13 @@ function saveZones() {{
   fetch('/save', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify({{ mask_zones: zones }})
+    body: JSON.stringify({{ mask_zones: zones, arrow: arrow }})
   }})
   .then(r => r.json())
   .then(data => {{
     if (data.ok) {{
-      statusEl.textContent = `✅ Sauvegardé ! ${{zones.length}} zone(s) dans mask.json`;
+      statusEl.textContent = `✅ Sauvegardé ! ${{zones.length}} zone(s) dans mask.json, ` +
+        (arrow ? 'sens autorisé défini' : '⚠️ PAS de sens autorisé (bouton ➡️)');
       statusEl.className = 'status success';
     }} else {{
       statusEl.textContent = '❌ Erreur: ' + data.error;
@@ -420,15 +515,33 @@ function saveZones() {{
 </html>"""
 
 
+def read_mask_file(mask_file):
+    try:
+        with open(mask_file) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_existing():
+    """Charge les zones du poste et la flèche de la caméra affichée."""
+    global EXISTING_ZONES, EXISTING_ARROW
+    data = read_mask_file(os.path.join(POSTE_DIR, "mask.json"))
+    EXISTING_ZONES = data.get("mask_zones", [])
+    EXISTING_ARROW = (data.get("directions") or {}).get(LANE)
+
+
 class MaskHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/' or self.path.startswith('/?'):
+            load_existing()  # relire : la page rechargée montre la dernière sauvegarde
             html = HTML_PAGE.format(
                 poste_name=POSTE_NAME,
                 frame_w=FRAME_W,
                 frame_h=FRAME_H,
                 frame_b64=FRAME_B64,
-                existing_zones=json.dumps(EXISTING_ZONES)
+                existing_zones=json.dumps(EXISTING_ZONES),
+                existing_arrow=json.dumps(EXISTING_ARROW)
             )
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -446,9 +559,15 @@ class MaskHandler(BaseHTTPRequestHandler):
                 zones = body.get('mask_zones', [])
 
                 mask_file = os.path.join(POSTE_DIR, "mask.json")
+                directions = read_mask_file(mask_file).get("directions") or {}
+                if body.get('arrow'):
+                    directions[LANE] = body['arrow']
+                else:
+                    directions.pop(LANE, None)
                 data = {
                     "poste": POSTE_NAME,
                     "mask_zones": zones,
+                    "directions": directions,
                     "frame_width": FRAME_W,
                     "frame_height": FRAME_H
                 }
@@ -477,7 +596,7 @@ class MaskHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    global POSTE_DIR, POSTE_NAME, FRAME_B64, FRAME_W, FRAME_H, EXISTING_ZONES
+    global POSTE_DIR, POSTE_NAME, FRAME_B64, FRAME_W, FRAME_H, LANE
 
     parser = argparse.ArgumentParser(
         description="Mask Picker Web — Définir les zones à masquer pour un poste"
@@ -542,16 +661,18 @@ def main():
     _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     FRAME_B64 = base64.b64encode(buffer).decode('utf-8')
 
-    # Charger les zones existantes
-    mask_file = os.path.join(POSTE_DIR, "mask.json")
-    if os.path.exists(mask_file):
-        try:
-            with open(mask_file, 'r') as f:
-                data = json.load(f)
-            EXISTING_ZONES = data.get("mask_zones", [])
-            print(f"📂 Mask existant: {len(EXISTING_ZONES)} zone(s)")
-        except Exception:
-            EXISTING_ZONES = []
+    # Une flèche par caméra : voie 1_ ou 2_ d'après le nom de la vidéo affichée
+    name = os.path.basename(video_path)
+    LANE = name[0] if name[:2] in ("1_", "2_") else "default"
+    load_existing()
+    if EXISTING_ZONES or EXISTING_ARROW:
+        print(f"📂 Mask existant: {len(EXISTING_ZONES)} zone(s), "
+              f"sens {'défini' if EXISTING_ARROW else 'NON défini'}")
+    if LANE != "default":
+        other = "2" if LANE == "1" else "1"
+        if any(f.startswith(other + "_") and f.lower().endswith(('.avi', '.mp4', '.mkv', '.mov'))
+               for f in os.listdir(POSTE_DIR)):
+            print(f"↔️  Deux caméras : ici la {LANE}_. Relancez avec --video {other}_… pour l'autre flèche")
 
     # Lancer le serveur
     server = HTTPServer(('0.0.0.0', args.port), MaskHandler)
