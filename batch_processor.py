@@ -748,6 +748,7 @@ def calculate_timestamps(results, start_datetime, fps):
             "readings": r.get("readings", [r["plate"]]),
             "sens": r.get("sens", plate_direction.SENS_INCONNU),
             "moving": r.get("moving", False),
+            "solo_box": r.get("solo_box"),
         })
     return final
 
@@ -1558,6 +1559,19 @@ def _main():
         poste_results = remove_poste_duplicates(poste_results)
         if len(poste_results) != before_global:
             log_progress(f"   🔁 Dédup globale: {before_global} → {len(poste_results)} plaques uniques")
+
+        # ── Plaques vues sur une seule image : sens déduit de leur position (par caméra) ──
+        for lane in {r.get("voie") for r in poste_results}:
+            refs = []
+            for v in videos_with_crops:
+                if get_video_lane(v["video_name"]) == lane:
+                    refs += plate_direction.reference_tracks(
+                        plate_direction.load_positions(v["crops_dir"]),
+                        load_direction_arrow(poste_dir, v["video_name"], poste_name), v["fps"])
+            n_deduits = plate_direction.deduce_sens(
+                [r for r in poste_results if r.get("voie") == lane], refs)
+            if n_deduits:
+                log_progress(f"   🧭 {n_deduits} sens déduits de la position (plaque vue sur une seule image)")
 
         # ── Export CSV pour ce poste ──
         poste_dur = time.time() - poste_start

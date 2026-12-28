@@ -6,6 +6,8 @@ déplacement à la flèche du poste (dessinée avec mask_picker.py).
   video_processor.py  → positions.json : la boîte de CHAQUE plaque détectée
   build_tracks()      → regroupe les boîtes d'un même véhicule (un « passage »)
   track_direction()   → 'autorise' / 'interdit' / 'indetermine'
+  deduce_sens()       → plaque vue sur une seule image : sens des passages suivis
+                        au même endroit de l'image
 
 Le sens est calculé APRÈS SAM3, à partir des positions enregistrées : modifier
 une flèche ne demande que `batch_processor.py --ocr-only`.
@@ -29,6 +31,11 @@ FAST_GATE = 4.0        # ... jusqu'à 4 largeurs de plaque
 MIN_MOVE_WIDTHS = 0.3  # déplacement minimal, en largeurs de plaque
 MIN_MOVE_PX = 15       # ... et en pixels (tremblement de la boîte, véhicule arrêté)
 MIN_COS = 0.35         # déplacement presque perpendiculaire à la flèche → indéterminé
+
+# Plaque vue une seule fois : comparaison aux passages suivis les plus proches
+NEAR_TRACKS = 15       # nombre de passages comparés
+NEAR_WIDTHS = 0.6      # tous à moins de 0,6 largeur de plaque
+NEAR_AGREE = 0.93      # ... et presque tous du même sens, sinon indéterminé
 
 _KEY_RE = re.compile(r'_f(\d+)_(?:\d{6}_)?p(\d+)_')
 
@@ -147,18 +154,63 @@ def track_direction(motion, arrow):
 def assign_tracks(results, positions, arrow, fps):
     """
     Ajoute à chaque lecture OCR : 'track' (n° de passage ou None), 'sens' et
-    'moving' (passage réellement suivi en mouvement).
+    'moving' (passage réellement suivi en mouvement). Une plaque vue sur une seule
+    image reçoit aussi 'solo_box', sa position, pour deduce_sens().
     """
-    info = {}
+    info, solo = {}, {}
     for tid, track in enumerate(build_tracks(positions, fps)):
         motion = track_motion(track)
         sens = track_direction(motion, arrow)
         for _, key, _ in track:
             info[key] = (tid, sens, motion is not None)
+        if len(track) == 1:
+            solo[track[0][1]] = track[0][2]
     for r in results:
-        r["track"], r["sens"], r["moving"] = info.get(
-            detection_key(r["filename"]), (None, SENS_INCONNU, False))
+        key = detection_key(r["filename"])
+        r["track"], r["sens"], r["moving"] = info.get(key, (None, SENS_INCONNU, False))
+        r["solo_box"] = solo.get(key)
     return results
+
+
+def reference_tracks(positions, arrow, fps):
+    """Passages au sens mesuré : liste de (sens, [boîtes])."""
+    refs = []
+    for track in build_tracks(positions, fps):
+        sens = track_direction(track_motion(track), arrow)
+        if sens != SENS_INCONNU:
+            refs.append((sens, [box for _, _, box in track]))
+    return refs
+
+
+def guess_sens(box, refs):
+    """Sens d'une plaque vue une seule fois, d'après les passages au même endroit."""
+    if len(refs) < NEAR_TRACKS:
+        return SENS_INCONNU
+    widths = sorted(b[2] - b[0] for _, boxes in refs for b in boxes)
+    x, y = _center(box)
+    near = sorted(
+        (min(math.hypot(cx - x, cy - y) for cx, cy in map(_center, boxes)), sens)
+        for sens, boxes in refs)[:NEAR_TRACKS]
+    if near[-1][0] > NEAR_WIDTHS * widths[len(widths) // 2]:
+        return SENS_INCONNU
+    ok = sum(sens == SENS_OK for _, sens in near) / NEAR_TRACKS
+    if ok >= NEAR_AGREE:
+        return SENS_OK
+    return SENS_KO if ok <= 1 - NEAR_AGREE else SENS_INCONNU
+
+
+def deduce_sens(rows, refs):
+    """
+    Complète les lignes 'indetermine' dont la plaque n'a été vue qu'une fois. À
+    appeler après la déduplication : aucune ligne n'est ajoutée ni retirée.
+    Retourne le nombre de sens déduits.
+    """
+    n = 0
+    for r in rows:
+        if r.get("sens") == SENS_INCONNU and r.get("solo_box"):
+            r["sens"] = guess_sens(r["solo_box"], refs)
+            n += r["sens"] != SENS_INCONNU
+    return n
 
 
 def merge_sens(rows):
